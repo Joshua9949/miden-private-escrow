@@ -1,0 +1,152 @@
+#! EscrowNote — a private escrow note script for Miden.
+#!
+#! A payer locks assets in a (private) note. Two consumption paths:
+#!
+#! CLAIM (recipient): only the named recipient account, only at or after
+#!   `release_height`, and only by proving knowledge of a release secret.
+#!   The secret is supplied as the note args preimage: the transaction passes
+#!   NoteArgs = Poseidon2.hashElements(secret) and an advice map entry
+#!   { hashElements(secret) : secret }. This script checks the args
+#!   commitment equals the commitment committed in note storage, then pipes
+#!   the advice preimage to memory, which re-hashes it and fails unless the
+#!   claimant actually knows the secret. Knowing the commitment alone (it is
+#!   visible to anyone who knows the private note details) is not enough.
+#!
+#! REFUND (sender): only the named sender account, only at or after
+#!   `reclaim_height`. No secret needed.
+#!
+#! Any other account fails. Unlike standard P2IDE there is no path where the
+#! recipient can consume before the release height, and no path where the
+#! recipient can consume at all without the release secret — the payer hands
+#! the secret to the freelancer only when the work is accepted.
+#!
+#! Note storage layout (12 felts):
+#!   [0] recipient_suffix   [1] recipient_prefix
+#!   [2] sender_suffix      [3] sender_prefix
+#!   [4] release_height     (0 = claimable as soon as the secret is known)
+#!   [5] reclaim_height     (must be > 0 for refund to ever be possible)
+#!   [6..8] reserved, must be zero (word-aligns the commitment)
+#!   [8..12] secret_commitment word felts, in Word.toFelts() order, where
+#!           secret_commitment = Poseidon2.hashElements(secret_felts)
+#!           and secret_felts is 8 felts (2 words) of high-entropy secret.
+#!
+#! Requires the consuming account to expose
+#! miden::standards::wallets::basic::move_note_assets_to_account
+#! (every basic wallet does).
+#!
+#! Consumers: committed accounts (note storage)
+#!
+#! Inputs:  [NOTE_ARGS_COMMITMENT]  (word supplied by the kernel)
+#! Outputs: []
+
+use miden::protocol::active_account
+use miden::protocol::account_id
+use miden::protocol::active_note
+use miden::protocol::tx
+use miden::standards::wallets::basic as basic_wallet
+use miden::core::mem
+
+const NUM_STORAGE_ITEMS = 12
+const STORAGE_PTR = 0
+const RECIPIENT_SUFFIX_ITEM = 0
+const RECIPIENT_PREFIX_ITEM = 1
+const SENDER_SUFFIX_ITEM = 2
+const SENDER_PREFIX_ITEM = 3
+const RELEASE_HEIGHT_ITEM = 4
+const RECLAIM_HEIGHT_ITEM = 5
+const SECRET_COMMITMENT_PTR = 8
+const SECRET_MEM_PTR = 1000
+const SECRET_NUM_WORDS = 2
+
+const ERR_ESCROW_UNEXPECTED_NUMBER_OF_STORAGE_ITEMS = "EscrowNote expects exactly 12 note storage items"
+const ERR_ESCROW_RELEASE_HEIGHT_NOT_REACHED = "failed to claim escrow note because the release block height is not reached yet"
+const ERR_ESCROW_RECLAIM_HEIGHT_NOT_REACHED = "failed to refund escrow note because the reclaim block height is not reached yet"
+const ERR_ESCROW_SECRET_COMMITMENT_MISMATCH = "escrow note args commitment does not match the secret commitment in note storage"
+const ERR_ESCROW_NOT_A_PARTY = "escrow note can only be consumed by its recipient (claim) or its sender (refund)"
+
+@note_script
+pub proc main
+    # FIRST, prove knowledge of the note-args preimage. This must happen
+    # before loading note storage: loading storage consumes advice inputs
+    # and a later adv.push_mapval for a custom entry fails (verified on
+    # MockChain, SDK 0.19.2). Every consumption therefore supplies an
+    # 8-felt args preimage: the claim path must supply the release secret
+    # (checked against storage below); the refund path supplies an arbitrary
+    # dummy preimage, which is ignored.
+    # => [NOTE_ARGS_COMMITMENT]
+    dupw
+    adv.push_mapval
+    push.SECRET_MEM_PTR
+    push.SECRET_NUM_WORDS
+    exec.mem::pipe_preimage_to_memory
+    drop
+    # => [NOTE_ARGS_COMMITMENT]
+
+    # Load note storage to memory at STORAGE_PTR and check its length.
+    # => [NOTE_ARGS_COMMITMENT]
+    push.NUM_STORAGE_ITEMS push.STORAGE_PTR exec.active_note::get_bounded_storage
+    # => [num_storage_items, NOTE_ARGS_COMMITMENT]
+    eq.NUM_STORAGE_ITEMS assert.err=ERR_ESCROW_UNEXPECTED_NUMBER_OF_STORAGE_ITEMS
+    # => [NOTE_ARGS_COMMITMENT]
+
+    # Is the consuming account the named recipient?
+    mem_load.RECIPIENT_PREFIX_ITEM mem_load.RECIPIENT_SUFFIX_ITEM
+    # => [recipient_suffix, recipient_prefix, NOTE_ARGS_COMMITMENT]
+    exec.active_account::get_id
+    # => [active_suffix, active_prefix, recipient_suffix, recipient_prefix, NOTE_ARGS_COMMITMENT]
+    exec.account_id::eq
+    # => [is_recipient, NOTE_ARGS_COMMITMENT]
+
+    if.true
+        # CLAIM PATH
+        # Release height must be reached: release_height <= current height.
+        mem_load.RELEASE_HEIGHT_ITEM exec.tx::get_reference_block_number
+        # => [current_height, release_height, NOTE_ARGS_COMMITMENT]
+        lte assert.err=ERR_ESCROW_RELEASE_HEIGHT_NOT_REACHED
+        # => [NOTE_ARGS_COMMITMENT]
+
+        # The note args commitment must equal the secret commitment in storage.
+        dupw
+        # => [NOTE_ARGS_COMMITMENT, NOTE_ARGS_COMMITMENT]
+        push.SECRET_COMMITMENT_PTR mem_loadw_le
+        # => [SECRET_COMMITMENT, NOTE_ARGS_COMMITMENT, NOTE_ARGS_COMMITMENT]
+        assert_eqw.err=ERR_ESCROW_SECRET_COMMITMENT_MISMATCH
+        # => [NOTE_ARGS_COMMITMENT]
+
+        # Knowledge of the secret was proven at entry (preimage pipe); the
+        # commitment equality above binds that preimage to this note.
+        dropw
+        # => []
+
+        exec.basic_wallet::move_note_assets_to_account
+        # => []
+    else
+        # Is the consuming account the named sender?
+        mem_load.SENDER_PREFIX_ITEM mem_load.SENDER_SUFFIX_ITEM
+        # => [sender_suffix, sender_prefix, NOTE_ARGS_COMMITMENT]
+        exec.active_account::get_id
+        # => [active_suffix, active_prefix, sender_suffix, sender_prefix, NOTE_ARGS_COMMITMENT]
+        exec.account_id::eq
+        # => [is_sender, NOTE_ARGS_COMMITMENT]
+
+        if.true
+            # REFUND PATH
+            # Reclaim height must be reached: reclaim_height <= current height.
+            # A reclaim height of 0 would make refund always available, so
+            # creators must set reclaim_height > release_height; see README.
+            mem_load.RECLAIM_HEIGHT_ITEM exec.tx::get_reference_block_number
+            # => [current_height, reclaim_height, NOTE_ARGS_COMMITMENT]
+            lte assert.err=ERR_ESCROW_RECLAIM_HEIGHT_NOT_REACHED
+            # => [NOTE_ARGS_COMMITMENT]
+            dropw
+            # => []
+            exec.basic_wallet::move_note_assets_to_account
+            # => []
+        else
+            # Neither party: always fail.
+            push.0 assert.err=ERR_ESCROW_NOT_A_PARTY
+            # unreachable
+            dropw
+        end
+    end
+end
